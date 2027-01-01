@@ -110,23 +110,18 @@ impl Memory {
     /// Take the pages written since the last call, one bit per host page.
     pub fn take_dirty_log(&self, id: u32) -> Result<Vec<u64>> {
         // Exclusive, so that no write is logged between protecting a page and taking its bit.
-        let slots = self.slots.write().unwrap();
-        let Some((guest, slot)) = slots.iter().find(|(_, slot)| slot.id == id) else {
+        let mut slots = self.slots.write().unwrap();
+        let Some((guest, slot)) = slots.iter_mut().find(|(_, slot)| slot.id == id) else {
             return err(libc::ENOENT);
         };
-        let Some(dirty) = &slot.dirty else {
+        let Some(dirty) = &mut slot.dirty else {
             return err(libc::ENOENT);
         };
-        let log: Vec<u64> = dirty
-            .iter()
-            .map(|word| word.swap(0, Ordering::Relaxed))
-            .collect();
-        for (first, count) in runs(&log) {
+        take_dirty(dirty, |first, count| {
             let start = guest + first * PAGE_SIZE;
             // SAFETY: only takes write access away from a part of an existing mapping.
-            check(unsafe { hv_vm_protect(start, (count * PAGE_SIZE) as usize, READ_ONLY) })?;
-        }
-        Ok(log)
+            check(unsafe { hv_vm_protect(start, (count * PAGE_SIZE) as usize, READ_ONLY) })
+        })
     }
 
     /// Handle a guest access that faulted. `missing` tells that nothing was mapped there, which is
@@ -194,6 +189,22 @@ impl Memory {
     }
 }
 
+/// Collect a slot's dirty pages and write-protect each run under the slot lock.
+fn take_dirty(
+    dirty: &mut [AtomicU64],
+    mut protect: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Vec<u64>> {
+    let log: Vec<u64> = dirty.iter_mut().map(|word| *word.get_mut()).collect();
+    for (first, count) in runs(&log) {
+        protect(first, count)?;
+    }
+    // On error the caller receives no bitmap, so a retry needs even the runs already protected.
+    for word in dirty {
+        *word.get_mut() = 0;
+    }
+    Ok(log)
+}
+
 /// The runs of set bits, as (first, count).
 fn runs(bits: &[u64]) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = Vec::new();
@@ -218,7 +229,27 @@ fn runs(bits: &[u64]) -> Vec<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::runs;
+    use super::*;
+
+    #[test]
+    fn failed_protection_keeps_the_whole_log_for_retry() {
+        let mut dirty = [AtomicU64::new(1), AtomicU64::new(2)];
+        let result = take_dirty(&mut dirty, |first, _| {
+            if first == 65 { err(libc::EIO) } else { Ok(()) }
+        });
+        assert_eq!(result.unwrap_err().errno(), libc::EIO);
+
+        let mut protected = Vec::new();
+        let log = take_dirty(&mut dirty, |first, count| {
+            protected.push((first, count));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(log, [1, 2]);
+        assert_eq!(protected, [(0, 1), (65, 1)]);
+        let empty = take_dirty(&mut dirty, |_, _| unreachable!()).unwrap();
+        assert_eq!(empty, [0, 0]);
+    }
 
     #[test]
     fn runs_join_across_words() {
