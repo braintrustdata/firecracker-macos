@@ -18,7 +18,7 @@ pub const EFD_NONBLOCK: i32 = 0o4000;
 /// Linux's `EFD_SEMAPHORE`: each read takes one off the counter.
 pub const EFD_SEMAPHORE: i32 = 1;
 
-type Hook = Arc<dyn Fn() + Send + Sync>;
+type Hook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 struct Shared {
     counter: Mutex<u64>,
@@ -85,12 +85,14 @@ impl EventFd {
         if v == 0 {
             return Ok(());
         }
-        let hook = self.shared.hook.read().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-            return Ok(());
+        let installed = self.shared.hook.read().unwrap();
+        if let Some(hook) = installed.clone() {
+            drop(installed);
+            return hook();
         }
+        // A concurrent set_hook must see this write when it checks for a pending count.
         let mut counter = self.counter();
+        drop(installed);
         let new = counter
             .checked_add(v)
             .filter(|&new| new != u64::MAX)
@@ -107,24 +109,28 @@ impl EventFd {
         Ok(())
     }
 
+    /// Consume a nonzero count while keeping the pipe in sync.
+    fn consume(&self, counter: &mut u64) -> io::Result<u64> {
+        if self.shared.semaphore && *counter > 1 {
+            *counter -= 1;
+            return Ok(1);
+        }
+        let mut byte = [0u8];
+        // SAFETY: reads one byte into a valid buffer from an open descriptor.
+        let ret = unsafe { libc::read(self.read_end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        if ret != 1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::mem::take(counter))
+    }
+
     /// Return the counter and reset it to zero. If it is zero, fail with `EAGAIN` or wait,
     /// depending on `EFD_NONBLOCK`.
     pub fn read(&self) -> io::Result<u64> {
         loop {
             let mut counter = self.counter();
-            if self.shared.semaphore && *counter > 1 {
-                *counter -= 1;
-                return Ok(1);
-            }
             if *counter != 0 {
-                let mut byte = [0u8];
-                // SAFETY: reads one byte into a valid buffer from an open descriptor.
-                let ret =
-                    unsafe { libc::read(self.read_end.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
-                if ret != 1 {
-                    return Err(io::Error::last_os_error());
-                }
-                return Ok(std::mem::take(&mut *counter));
+                return self.consume(&mut counter);
             }
             drop(counter);
             if self.shared.nonblock {
@@ -150,14 +156,19 @@ impl EventFd {
 
     /// Call `hook` on every write instead of counting it, or go back to counting. A count that
     /// was pending is delivered to the new hook, as KVM does when it attaches an irqfd.
-    pub fn set_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.shared.hook.write().unwrap() = hook.clone();
-        if let Some(hook) = hook {
-            let pending = *self.counter() != 0;
-            if pending && self.read().is_ok() {
-                hook();
+    /// If delivery fails, keep the count and the previous hook. The hook must not call back
+    /// into this eventfd during registration.
+    pub fn set_hook(&self, hook: Option<Hook>) -> io::Result<()> {
+        let mut installed = self.shared.hook.write().unwrap();
+        if let Some(deliver) = &hook {
+            let mut counter = self.counter();
+            if *counter != 0 {
+                deliver()?;
+                self.consume(&mut counter)?;
             }
         }
+        *installed = hook;
+        Ok(())
     }
 }
 
@@ -206,12 +217,39 @@ mod tests {
         let seen = calls.clone();
         evt.set_hook(Some(Arc::new(move || {
             seen.fetch_add(1, Ordering::SeqCst);
-        })));
+            Ok(())
+        })))
+        .unwrap();
         evt.try_clone().unwrap().write(1).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        evt.set_hook(None);
+        evt.set_hook(None).unwrap();
         assert!(evt.read().is_err());
         evt.write(4).unwrap();
         assert_eq!(evt.read().unwrap(), 4);
+    }
+
+    #[test]
+    fn hook_reports_delivery_errors_to_the_writer() {
+        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        evt.set_hook(Some(Arc::new(|| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })))
+        .unwrap();
+        let writer = evt.try_clone().unwrap();
+        assert_eq!(writer.write(1).unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn failed_hook_install_keeps_the_pending_count() {
+        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        evt.write(2).unwrap();
+        let error = evt
+            .set_hook(Some(Arc::new(|| {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        evt.write(3).unwrap();
+        assert_eq!(evt.read().unwrap(), 5);
     }
 }

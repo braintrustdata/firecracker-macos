@@ -304,25 +304,25 @@ impl VmFd {
         let vm = Arc::downgrade(&self.shared);
         let ready = OnceLock::new();
         fd.set_hook(Some(Arc::new(move || {
-            // A write before there is an interrupt controller is lost, as nothing listens.
             if ready.get().is_none() {
                 match vm.upgrade() {
                     Some(vm) if vm.gic.lock().unwrap().created => ready.get_or_init(|| ()),
-                    _ => return,
+                    _ => return Err(std::io::Error::from_raw_os_error(libc::ENODEV)),
                 };
             }
             // SAFETY: no memory is passed. Firecracker's interrupts are edge-triggered.
             unsafe {
-                hv_gic_set_spi(intid, true);
-                hv_gic_set_spi(intid, false);
+                check(hv_gic_set_spi(intid, true))?;
+                check(hv_gic_set_spi(intid, false))?;
             }
-        })));
+            Ok(())
+        })))?;
         Ok(())
     }
 
     /// Undoes [`VmFd::register_irqfd`].
     pub fn unregister_irqfd(&self, fd: &EventFd, _gsi: u32) -> Result<()> {
-        fd.set_hook(None);
+        fd.set_hook(None)?;
         Ok(())
     }
 
