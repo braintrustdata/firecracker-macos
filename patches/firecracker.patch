@@ -607,6 +607,19 @@ index 933e75e..3ebc9c3 100644
  /// Try to convert block attributes into the topology value for the virtio-block device
  fn calculate_blk_size_and_topology(
      attrs: BlockDeviceAttributes,
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
+index fe102cd..9cc88b6 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
+@@ -209,7 +209,7 @@ impl SyncFileEngine {
+         // flush() first to force any cached data out of rust buffers.
+         self.file.flush().map_err(SyncIoError::Flush)?;
+         // Sync data out to physical media on host.
+-        self.file.sync_all().map_err(SyncIoError::SyncAll)
++        crate::utils::sync_file(&self.file).map_err(SyncIoError::SyncAll)
+     }
+ 
+     pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, SyncIoError> {
 diff --git a/src/vmm/src/devices/virtio/net/mod.rs b/src/vmm/src/devices/virtio/net/mod.rs
 index 371ae45..c2efe96 100644
 --- a/src/vmm/src/devices/virtio/net/mod.rs
@@ -737,6 +750,20 @@ index 0b087ec..01a01a6 100644
  /// Implements platform specific functionality.
  /// Supported platforms: x86_64 and aarch64.
  pub mod arch;
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 81fe524..58b55aa 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -202,8 +202,7 @@ fn snapshot_state_to_file(
+         .flush()
+         .map_err(|err| SnapshotBackingFile("flush", err))?;
+     if sync_snapshot_files {
+-        snapshot_file
+-            .sync_all()
++        crate::utils::sync_file(&snapshot_file)
+             .map_err(|err| SnapshotBackingFile("sync_all", err))?;
+     }
+     Ok(())
 diff --git a/src/vmm/src/seccomp.rs b/src/vmm/src/seccomp.rs
 index 6732f24..a24fd54 100644
 --- a/src/vmm/src/seccomp.rs
@@ -775,6 +802,28 @@ index 065d6b5..424a499 100644
          };
  
          std::ptr::copy(
+diff --git a/src/vmm/src/utils/mod.rs b/src/vmm/src/utils/mod.rs
+index 2f7954e..78ab076 100644
+--- a/src/vmm/src/utils/mod.rs
++++ b/src/vmm/src/utils/mod.rs
+@@ -209,6 +209,17 @@ pub fn set_stdout_nonblocking() {
+     }
+ }
+ 
++/// Syncs a file with `fsync`, as on Linux. On macOS, `File::sync_all` also makes the drive empty its
++/// cache, which takes milliseconds each time. As in other VMMs on macOS, the last writes can be lost
++/// if the Mac loses power.
++pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
++    // SAFETY: the file is open for the whole call.
++    match unsafe { libc::fsync(std::os::fd::AsRawFd::as_raw_fd(file)) } {
++        0 => Ok(()),
++        _ => Err(std::io::Error::last_os_error()),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/src/vmm/src/utils/signal.rs b/src/vmm/src/utils/signal.rs
 index 5178c7e..b5f5c5d 100644
 --- a/src/vmm/src/utils/signal.rs
@@ -880,9 +929,18 @@ index 5ea8d73..c231772 100644
              .as_ref()
              // Safe to unwrap since constructor make this 'Some'.
 diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
-index 72af2bd..fa4dfd5 100644
+index 72af2bd..33a0e8c 100644
 --- a/src/vmm/src/vstate/vm.rs
 +++ b/src/vmm/src/vstate/vm.rs
+@@ -861,7 +861,7 @@ trait MemoryFile: WriteVolatile + Seek + Write {
+ 
+ impl MemoryFile for File {
+     fn sync_all(&self) -> std::io::Result<()> {
+-        File::sync_all(self)
++        crate::utils::sync_file(self)
+     }
+ }
+ 
 @@ -887,14 +887,20 @@ fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
      // KVM_MEM_LOG_DIRTY_PAGES, but rather it uses 8 bits per page (e.g. 1 byte), setting the
      // least significant bit to 1 if the page corresponding to a byte is in core (available in

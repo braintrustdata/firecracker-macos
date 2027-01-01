@@ -27,7 +27,7 @@ It applies the firewall rules and passes the guest's traffic to ordinary macOS s
 You need a Mac with Apple Silicon and macOS 15 or newer.
 
 ```sh
-version=1.19.0-1
+version=1.19.0-2
 name=firecracker-macos-v$version-aarch64
 url=https://github.com/exoharness/firecracker-macos/releases/download/v$version
 
@@ -96,6 +96,7 @@ apply, except for the differences listed here and the network setup.
 | Isolation of the process | No jailer or seccomp filters. Exo limits the process with Seatbelt, the macOS sandbox. |
 | Network | A network inside the `firecracker` process replaces TAP devices and nftables. It carries TCP and UDP over IPv4, and only the gateway answers pings. |
 | Snapshots | A snapshot from a Mac doesn't load on Linux, or the other way around. |
+| Disk syncs | Like Linux, it calls `fsync`, but on macOS that doesn't empty the drive's own cache. The last writes can be lost if the Mac loses power. |
 | Not supported | vhost-user, io_uring, PCI devices from the host, huge pages, and page faults handled by another process. |
 
 ## Give a VM a network
